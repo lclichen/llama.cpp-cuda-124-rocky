@@ -10,19 +10,24 @@ on:
         required: false
         type: boolean
         default: false
+      llama_cpp_ref:
+        description: 'llama.cpp ref to build: blank = latest release; fill "master" for Qwen4 (#33626)'
+        required: false
+        type: string
+        default: ''
       build_unsloth:
-        description: 'Also build Unsloth iq1-narrow branch for Qwen3.8-UD'
+        description: 'Also build Unsloth iq1-narrow branch (legacy Qwen3.8-UD 1-bit; NOT needed for Qwen4)'
         required: false
         type: boolean
-        default: true
+        default: false
 
 jobs:
   check-release:
     runs-on: ubuntu-latest
     outputs:
       should_build: ${{ steps.check.outputs.should_build }}
+      build_ref: ${{ steps.check.outputs.build_ref }}
       release_tag: ${{ steps.check.outputs.release_tag }}
-      release_hash: ${{ steps.check.outputs.release_hash }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -31,28 +36,61 @@ jobs:
 
       - name: Check for new llama.cpp release
         id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_OVERRIDE: ${{ inputs.llama_cpp_ref }}
+          FORCE_BUILD: ${{ inputs.force_build }}
         run: |
-          LATEST_RELEASE=$(curl -s https://api.github.com/repos/ggml-org/llama.cpp/releases/latest | jq -r '.tag_name')
-          RELEASE_HASH=$(curl -s https://api.github.com/repos/ggml-org/llama.cpp/releases/latest | jq -r '.target_commitish')
-          echo "Latest llama.cpp release: $LATEST_RELEASE"
-          echo "Release hash: $RELEASE_HASH"
+          set -euo pipefail
 
-          if git tag | grep -q "^${LATEST_RELEASE}$"; then
-            echo "Release $LATEST_RELEASE already built"
-            if [ "${{ github.event.inputs.force_build }}" = "true" ]; then
-              echo "should_build=true" >> $GITHUB_OUTPUT
-            else
-              echo "should_build=false" >> $GITHUB_OUTPUT
-            fi
-          else
-            echo "New release detected: $LATEST_RELEASE"
-            echo "should_build=true" >> $GITHUB_OUTPUT
+          # 手动指定 ref（master / tag）时优先，跳过 release 检测
+          if [ -n "${REF_OVERRIDE:-}" ] && [ "$REF_OVERRIDE" != "null" ]; then
+            BUILD_REF="$REF_OVERRIDE"
+            SAFE_REF=$(printf '%s' "$BUILD_REF" | tr '/' '-' | tr -cd 'A-Za-z0-9._-')
+            TAG="${SAFE_REF}-r${{ github.run_number }}"
+            echo "Manual override: build '$BUILD_REF', repo tag '$TAG'"
+            {
+              echo "should_build=true"
+              echo "build_ref=$BUILD_REF"
+              echo "release_tag=$TAG"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
           fi
-          echo "release_tag=$LATEST_RELEASE" >> $GITHUB_OUTPUT
-          echo "release_hash=$RELEASE_HASH" >> $GITHUB_OUTPUT
+
+          # 带 token + 重试；jq -r 在字段缺失时会输出字符串 "null"，必须显式校验
+          TAG=""
+          for i in 1 2 3; do
+            curl -fsSL --connect-timeout 15 \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              https://api.github.com/repos/ggml-org/llama.cpp/releases/latest -o release.json || true
+            TAG=$(jq -er '.tag_name // empty' release.json 2>/dev/null || true)
+            if printf '%s' "$TAG" | grep -Eq '^(v[0-9]+\.[0-9]+\.[0-9]+|b[0-9]+)$'; then
+              break
+            fi
+            echo "::warning::Attempt $i got invalid tag_name '$TAG' (API error / rate limit?)"
+            jq -r '.message // empty' release.json 2>/dev/null || true
+            TAG=""
+            sleep 10
+          done
+
+          if [ -z "$TAG" ]; then
+            echo "::error::Cannot determine latest llama.cpp release tag; aborting instead of cloning 'null'."
+            exit 1
+          fi
+          echo "Latest llama.cpp release: $TAG"
+
+          if [ -n "$(git tag -l "$TAG")" ] && [ "${FORCE_BUILD:-false}" != "true" ]; then
+            echo "Release $TAG already built"
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "build_ref=$TAG" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
 
   # ============================================================
-  # Mainline build (原有逻辑完全保留)
+  # Mainline build
   # ============================================================
   build-mainline:
     needs: check-release
@@ -82,21 +120,27 @@ jobs:
           df -h
 
       - name: Build llama.cpp Mainline with CUDA
+        env:
+          BUILD_REF: ${{ needs.check-release.outputs.build_ref }}
         run: |
+          if [ -z "$BUILD_REF" ] || [ "$BUILD_REF" = "null" ]; then
+            echo "::error::BUILD_REF is empty or 'null'"; exit 1
+          fi
           docker pull nvidia/cuda:${{ matrix.cuda_tag }}
-          docker run --rm -v $PWD:/workspace nvidia/cuda:${{ matrix.cuda_tag }} bash -c "
+          docker run --rm -e BUILD_REF -v $PWD:/workspace nvidia/cuda:${{ matrix.cuda_tag }} bash -c "
             set -e
             dnf install -y epel-release && dnf update -y
             dnf config-manager --set-enabled powertools
             dnf install -y gcc-toolset-11-gcc gcc-toolset-11-gcc-c++ gcc-toolset-11-libstdc++-devel
-            dnf install -y git cmake ninja-build make openssl-devel ca-certificates
+            dnf install -y git cmake ninja-build make openssl-devel libcurl-devel ca-certificates
             dnf clean all && rm -rf /var/cache/dnf
             source /opt/rh/gcc-toolset-11/enable
 
             cd /workspace
-            git clone --depth 1 --branch ${{ needs.check-release.outputs.release_tag }} https://github.com/ggml-org/llama.cpp.git || \
-              (git clone https://github.com/ggml-org/llama.cpp.git && cd llama.cpp && git checkout ${{ needs.check-release.outputs.release_hash }})
+            git clone --depth 1 --branch \$BUILD_REF https://github.com/ggml-org/llama.cpp.git || \
+              (git clone https://github.com/ggml-org/llama.cpp.git && cd llama.cpp && git checkout \$BUILD_REF)
             cd llama.cpp
+            GIT_HASH=\$(git rev-parse HEAD)
 
             export LIBRARY_PATH=\"/usr/local/cuda/lib64/stubs\${LIBRARY_PATH:+:\$LIBRARY_PATH}\"
             ln -sf /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so.1
@@ -109,6 +153,8 @@ jobs:
               -DGGML_NATIVE=OFF \
               -DLLAMA_BUILD_TESTS=OFF \
               -DLLAMA_BUILD_EXAMPLES=OFF \
+              -DLLAMA_BUILD_TOOLS=ON \
+              -DLLAMA_CURL=ON \
               -DCMAKE_EXE_LINKER_FLAGS='-Wl,-rpath-link,/usr/local/cuda/lib64/stubs' \
               -DCMAKE_SHARED_LINKER_FLAGS='-Wl,-rpath-link,/usr/local/cuda/lib64/stubs'
 
@@ -121,12 +167,12 @@ jobs:
 
             cat > binaries/cuda-${{ matrix.cuda_version_short }}/VERSION.txt << EOF
           Variant: Mainline
-          Version: ${{ needs.check-release.outputs.release_tag }}
+          Version: \${BUILD_REF}
           CUDA: ${{ matrix.cuda_version }}
           OS: Rocky Linux 8
           Archs: ${{ matrix.architectures }}
           Date: \$(date -u +%Y-%m-%d)
-          Hash: ${{ needs.check-release.outputs.release_hash }}
+          Hash: \${GIT_HASH}
           EOF
             ls -lh binaries/cuda-${{ matrix.cuda_version_short }}/
             rm -rf llama.cpp
@@ -150,11 +196,11 @@ jobs:
           retention-days: 7
 
   # ============================================================
-  # Unsloth iq1-narrow build (新增，独立 job)
+  # Unsloth iq1-narrow build（遗留 Qwen3.8-UD 1-bit 专用，默认不构建）
   # ============================================================
   build-unsloth:
     needs: check-release
-    if: github.event.inputs.build_unsloth == 'true' || github.event.inputs.force_build == 'true'
+    if: github.event_name == 'workflow_dispatch' && inputs.build_unsloth == true
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -187,7 +233,7 @@ jobs:
             dnf install -y epel-release && dnf update -y
             dnf config-manager --set-enabled powertools
             dnf install -y gcc-toolset-11-gcc gcc-toolset-11-gcc-c++ gcc-toolset-11-libstdc++-devel
-            dnf install -y git cmake ninja-build make openssl-devel ca-certificates
+            dnf install -y git cmake ninja-build make openssl-devel libcurl-devel ca-certificates
             dnf clean all && rm -rf /var/cache/dnf
             source /opt/rh/gcc-toolset-11/enable
 
@@ -208,6 +254,8 @@ jobs:
               -DGGML_NATIVE=OFF \
               -DLLAMA_BUILD_TESTS=OFF \
               -DLLAMA_BUILD_EXAMPLES=OFF \
+              -DLLAMA_BUILD_TOOLS=ON \
+              -DLLAMA_CURL=ON \
               -DCMAKE_EXE_LINKER_FLAGS='-Wl,-rpath-link,/usr/local/cuda/lib64/stubs' \
               -DCMAKE_SHARED_LINKER_FLAGS='-Wl,-rpath-link,/usr/local/cuda/lib64/stubs'
 
@@ -219,7 +267,7 @@ jobs:
             find binaries/cuda-unsloth-${{ matrix.cuda_version_short }}/ -type f -executable ! -name '*.so*' -exec strip {} \; 2>/dev/null || true
 
             cat > binaries/cuda-unsloth-${{ matrix.cuda_version_short }}/VERSION.txt << EOF
-          Variant: Unsloth iq1-narrow (Qwen3.8-UD)
+          Variant: Unsloth iq1-narrow (legacy Qwen3.8-UD)
           Commit: \${UNSLOTH_COMMIT}
           CUDA: ${{ matrix.cuda_version }}
           OS: Rocky Linux 8
@@ -233,7 +281,6 @@ jobs:
           sudo chown -R $(id -u):$(id -g) $PWD
           echo "=== Final disk usage ==="
           df -h
-          
 
       - name: Create tarball
         run: |
@@ -279,11 +326,12 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${{ needs.check-release.outputs.release_tag }}"
+          case "$TAG" in ""|null) echo "::error::invalid release tag '$TAG'"; exit 1;; esac
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git commit --allow-empty -m "llama.cpp ${TAG} (CUDA 12.4 Rocky8 build $(date -u +%Y-%m-%dT%H:%M:%SZ))"
-          git tag "${TAG}"
-          git push origin "refs/tags/${TAG}"
+          git tag -f "${TAG}"
+          git push -f origin "refs/tags/${TAG}"
 
       - name: Create Release
         if: needs.build-mainline.result == 'success'
@@ -294,15 +342,21 @@ jobs:
           body: |
             # llama.cpp ${{ needs.check-release.outputs.release_tag }} with CUDA 12.4
 
+            Build ref: `${{ needs.check-release.outputs.build_ref }}`
+
             ## Variants
             | File | Description |
             |------|-------------|
-            | `*-cuda-12.4-amd64.tar.gz` | Official mainline release |
-            | `*-cuda-unsloth-12.4-amd64.tar.gz` | Unsloth `iq1-narrow` for **Qwen3.8-UD** |
+            | `*-cuda-12.4-amd64.tar.gz` | Official mainline (release tag or manual ref) |
+            | `*-cuda-unsloth-12.4-amd64.tar.gz` | Unsloth `iq1-narrow`, legacy **Qwen3.8-UD** 1-bit (only when `build_unsloth` is checked) |
+
+            ## Qwen4 note
+            Qwen4-35B-A3B requires a build containing ggml-org/llama.cpp#33626 (merged 2026-12-03).
+            Upstream releases up to v1.1.0 do NOT include it; use a `master` build.
 
             ## Build Info
             - CUDA 12.4.1 + cuDNN, Rocky Linux 8
-            - Architectures: 7.5, 8.0, 8.6, 8.9, 9.0
+            - Architectures: 7.5, 8.0, 8.6, 8.9, 9.0 (PTX)
           files: release-assets/*
           draft: false
           prerelease: false
